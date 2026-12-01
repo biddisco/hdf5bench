@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <mpi.h>
 #include <hdf5.h>
 #include <math.h>
@@ -35,6 +38,7 @@ void usage(int rank) {
         printf("  [-c chunk_elements]\n");
         printf("  [-o output_prefix]\n");
         printf("  [-i num_iterations]\n");
+        printf("  [-s] use the HDF5 subfiling VFD (shared mode)\n");
         printf("  [--printenv]\n");
     }
 }
@@ -68,6 +72,7 @@ int main(int argc, char **argv) {
     char filename[4096];
 
     int iterations = 1;
+    int use_subfiling = 0;
 
     // ---------------------------
     // Parse args
@@ -81,6 +86,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-T") == 0) threshold = atoll(argv[++i]);
         else if (strcmp(argv[i], "-c") == 0) chunk_size = atoll(argv[++i]);
         else if (strcmp(argv[i], "-i") == 0) iterations = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-s") == 0) use_subfiling = 1;
         else if (strcmp(argv[i], "-o") == 0) strncpy(output_prefix, argv[++i], sizeof(output_prefix)-1);
         else if (strcmp(argv[i], "--printenv") == 0) print_env = 1;
     }
@@ -90,7 +96,9 @@ int main(int argc, char **argv) {
         setenv("MPICH_MPIIO_HINTS_DISPLAY", "1", 1);
         setenv("MPICH_MPIIO_STATS", "1", 1);
     }
-    MPI_Init(&argc, &argv);
+    /* subfiling VFD requires MPI_THREAD_MULTIPLE */
+    int provided = 0;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
 
     int rank, size, rank_comm;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -127,6 +135,51 @@ int main(int argc, char **argv) {
         strcpy(scaling, "strong");
     }
 
+    // create the parent directory of the output prefix if needed (rank 0
+    // does it and broadcasts the result, so no rank races on a missing
+    // directory).  Campaign harnesses only create the per-run working
+    // directory, not the output directory the -o prefix points into;
+    // MPI_File_open then fails with "File does not exist".
+    {
+        int dirStatus = 0; // 0: ok, 1: error
+        if (rank == 0)
+        {
+            char outDir[4096];
+            strncpy(outDir, output_prefix, sizeof(outDir) - 1);
+            outDir[sizeof(outDir) - 1] = '\0';
+            char *slash = strrchr(outDir, '/');
+            if (slash && slash != outDir)
+            {
+                *slash = '\0';
+                if (mkdir(outDir, 0755) != 0 && errno != EEXIST)
+                {
+                    // tolerate existing parents; create_parents one level at a time
+                    char *p = outDir + 1;
+                    while ((slash = strchr(p, '/')) != NULL)
+                    {
+                        *slash = '\0';
+                        mkdir(outDir, 0755); // ignore EEXIST
+                        *slash = '/';
+                        p = slash + 1;
+                    }
+                    if (mkdir(outDir, 0755) != 0 && errno != EEXIST)
+                    {
+                        if (rank == 0)
+                            fprintf(stderr, "ERROR: cannot create output directory %s: %s\n",
+                                    outDir, strerror(errno));
+                        dirStatus = 1;
+                    }
+                }
+            }
+        }
+        MPI_Bcast(&dirStatus, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (dirStatus == 1)
+        {
+            MPI_Finalize();
+            return 1;
+        }
+    }
+
     size_t elems_rank = per_rank_size / sizeof(double);
     size_t elems_field = elems_rank / num_fields;
 
@@ -152,6 +205,37 @@ int main(int argc, char **argv) {
         // ---------------------------
         hid_t plist = H5Pcreate(H5P_FILE_ACCESS);
         H5Pset_fapl_mpio(plist, rank_comm, MPI_INFO_NULL);
+        if (use_subfiling)
+        {
+#ifdef H5_HAVE_SUBFILING_VFD
+            // stack the subfiling VFD on the mpio fapl; SELECT_IOC_EVERY_NTH_RANK
+            // with the default stride (1) makes every rank an IOC, stripe size
+            // fixed at 32 MiB to match the IPPL campaigns.
+            // H5Pset_fapl_subfiling takes an H5FD_subfiling_config_t (with
+            // magic/version/ioc_fapl_id) -- get the defaults first, then
+            // override the shared geometry.
+            H5FD_subfiling_config_t sf;
+            if (H5Pget_fapl_subfiling(plist, &sf) < 0) {
+                if (rank == 0) fprintf(stderr, "ERROR: H5Pget_fapl_subfiling failed\n");
+                MPI_Finalize();
+                return 1;
+            }
+            sf.shared_cfg.ioc_selection = SELECT_IOC_EVERY_NTH_RANK;
+            sf.shared_cfg.stripe_size   = 33554432;
+            sf.shared_cfg.stripe_count  = -1;
+            if (H5Pset_fapl_subfiling(plist, &sf) < 0) {
+                if (rank == 0) fprintf(stderr, "ERROR: H5Pset_fapl_subfiling failed\n");
+                MPI_Finalize();
+                return 1;
+            }
+#else
+            if (rank == 0)
+                fprintf(stderr, "ERROR: this HDF5 library was built without the subfiling VFD "
+                                "(H5_HAVE_SUBFILING_VFD undefined); -s is not available\n");
+            MPI_Finalize();
+            return 1;
+#endif
+        }
 
         H5Pset_file_locking(plist, 0, 0);
 
