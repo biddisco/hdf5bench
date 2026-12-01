@@ -198,6 +198,26 @@ int main(int argc, char **argv) {
     else
         sprintf(filename, "%s_shared.h5", output_prefix);
 
+    // CSVData-2 summary: one self-describing name, value line per iteration
+    // (no header row), so runs concatenate into one file and stay readable;
+    // see benchkit.plot.  Rank 0 writes and flushes after every iteration so
+    // a killed run still leaves one line per completed iteration.
+    FILE *csv = NULL;
+    if (rank == 0) {
+        csv = fopen("io_summary.csv", "w");
+        if (!csv) {
+            fprintf(stderr, "ERROR: cannot open io_summary.csv for writing\n");
+        }
+    }
+    {
+        int csvStatus = (rank == 0 && !csv) ? 1 : 0;
+        MPI_Bcast(&csvStatus, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (csvStatus == 1) {
+            MPI_Finalize();
+            return 1;
+        }
+    }
+
     for (int iter = 1; iter <= iterations; iter++) {
 
         // ---------------------------
@@ -348,6 +368,7 @@ int main(int argc, char **argv) {
 
             printf("Total data: %.3f GiB\n", total_bytes / GiB);
             printf("Iteration: %i of %i\n", iter, iterations);
+            printf("Subfiling: %s\n", use_subfiling ? "yes" : "no");
 
             printf("\n");
             printf("Stats (max, min, mean, std)\n");
@@ -364,10 +385,60 @@ int main(int argc, char **argv) {
             printf("Bandwidth (+close):       %8.3f GiB/s\n", total_bytes / t_total / GiB);
             printf("===== END REPORT =====\n\n");
             fflush(stdout);
+
+            // CSVData-2 line for this iteration
+            fprintf(csv,
+                    "CSVData-2"
+                    ", benchmark, hdf5bench"
+                    ", iteration, %d"
+                    ", iterations, %d"
+                    ", mode, %s"
+                    ", scaling, %s"
+                    ", ranks, %d"
+                    ", fields, %d"
+                    ", per_rank_bytes, %zu"
+                    ", total_bytes, %.8g"
+                    ", alignment_bytes, %zu"
+                    ", alignment_threshold_bytes, %zu"
+                    ", chunk_elements, %llu"
+                    ", subfiling, %d"
+                    ", create_max_s, %.8g"
+                    ", create_min_s, %.8g"
+                    ", create_mean_s, %.8g"
+                    ", create_std_s, %.8g"
+                    ", write_max_s, %.8g"
+                    ", write_min_s, %.8g"
+                    ", write_mean_s, %.8g"
+                    ", write_std_s, %.8g"
+                    ", flush_max_s, %.8g"
+                    ", flush_min_s, %.8g"
+                    ", flush_mean_s, %.8g"
+                    ", flush_std_s, %.8g"
+                    ", close_max_s, %.8g"
+                    ", close_min_s, %.8g"
+                    ", close_mean_s, %.8g"
+                    ", close_std_s, %.8g"
+                    ", total_s, %.8g"
+                    ", bandwidth_write_GiB_s, %.8g"
+                    ", bandwidth_flush_GiB_s, %.8g"
+                    ", bandwidth_close_GiB_s, %.8g"
+                    "\n",
+                    iter, iterations, mode, scaling, size, num_fields, per_rank_size, total_bytes,
+                    alignment, threshold, (unsigned long long)chunk_size, use_subfiling,
+                    stats_create.max, stats_create.min, stats_create.mean, stats_create.std,
+                    stats_write.max, stats_write.min, stats_write.mean, stats_write.std,
+                    stats_flush.max, stats_flush.min, stats_flush.mean, stats_flush.std,
+                    stats_close.max, stats_close.min, stats_close.mean, stats_close.std, t_total,
+                    total_bytes / (t_bar_write - t_start) / GiB,
+                    total_bytes / (t_bar_flush - t_start) / GiB, total_bytes / t_total / GiB);
+            fflush(csv);
         }
     }
 
     free(data);
+
+    if (rank == 0 && csv)
+        fclose(csv);
 
     MPI_Finalize();
     return 0;
