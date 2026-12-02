@@ -228,22 +228,12 @@ int main(int argc, char **argv) {
         if (use_subfiling)
         {
 #ifdef H5_HAVE_SUBFILING_VFD
-            // stack the subfiling VFD on the mpio fapl; SELECT_IOC_EVERY_NTH_RANK
-            // with the default stride (1) makes every rank an IOC, stripe size
-            // fixed at 32 MiB to match the IPPL campaigns.
-            // H5Pset_fapl_subfiling takes an H5FD_subfiling_config_t (with
-            // magic/version/ioc_fapl_id) -- get the defaults first, then
-            // override the shared geometry.
-            H5FD_subfiling_config_t sf;
-            if (H5Pget_fapl_subfiling(plist, &sf) < 0) {
-                if (rank == 0) fprintf(stderr, "ERROR: H5Pget_fapl_subfiling failed\n");
-                MPI_Finalize();
-                return 1;
-            }
-            sf.shared_cfg.ioc_selection = SELECT_IOC_EVERY_NTH_RANK;
-            sf.shared_cfg.stripe_size   = 33554432;
-            sf.shared_cfg.stripe_count  = -1;
-            if (H5Pset_fapl_subfiling(plist, &sf) < 0) {
+            // stack the subfiling VFD on the mpio fapl with the driver
+            // defaults (one IOC per node, 32 MiB stripes); the documented
+            // H5FD_SUBFILING_* environment variables override them at
+            // file-open time (H5FD_SUBFILING_STRIPE_SIZE, _IOC_PER_NODE,
+            // _IOC_SELECTION_CRITERIA) -- keep all tuning in the environment
+            if (H5Pset_fapl_subfiling(plist, NULL) < 0) {
                 if (rank == 0) fprintf(stderr, "ERROR: H5Pset_fapl_subfiling failed\n");
                 MPI_Finalize();
                 return 1;
@@ -368,7 +358,14 @@ int main(int argc, char **argv) {
 
             printf("Total data: %.3f GiB\n", total_bytes / GiB);
             printf("Iteration: %i of %i\n", iter, iterations);
-            printf("Subfiling: %s\n", use_subfiling ? "yes" : "no");
+            if (use_subfiling) {
+                // env vars override the driver defaults at open time
+                const char *ioc_per_node = getenv("H5FD_SUBFILING_IOC_PER_NODE");
+                const char *stripe_size  = getenv("H5FD_SUBFILING_STRIPE_SIZE");
+                printf("Subfiling: yes (IOCs per node: %s, stripe size: %s)\n",
+                       ioc_per_node ? ioc_per_node : "1 (default)",
+                       stripe_size ? stripe_size : "33554432 (default)");
+            }
 
             printf("\n");
             printf("Stats (max, min, mean, std)\n");
@@ -421,8 +418,7 @@ int main(int argc, char **argv) {
                     ", total_s, %.8g"
                     ", bandwidth_write_GiB_s, %.8g"
                     ", bandwidth_flush_GiB_s, %.8g"
-                    ", bandwidth_close_GiB_s, %.8g"
-                    "\n",
+                    ", bandwidth_close_GiB_s, %.8g",
                     iter, iterations, mode, scaling, size, num_fields, per_rank_size, total_bytes,
                     alignment, threshold, (unsigned long long)chunk_size, use_subfiling,
                     stats_create.max, stats_create.min, stats_create.mean, stats_create.std,
@@ -431,6 +427,23 @@ int main(int argc, char **argv) {
                     stats_close.max, stats_close.min, stats_close.mean, stats_close.std, t_total,
                     total_bytes / (t_bar_write - t_start) / GiB,
                     total_bytes / (t_bar_flush - t_start) / GiB, total_bytes / t_total / GiB);
+            // record the governing H5FD_SUBFILING_* env vars (H5Pget_fapl_subfiling
+            // does not reflect them): the tuning knobs with their defaults, and
+            // the placement prefixes only when actually set
+            if (use_subfiling) {
+                const char *ioc_per_node = getenv("H5FD_SUBFILING_IOC_PER_NODE");
+                const char *stripe_size  = getenv("H5FD_SUBFILING_STRIPE_SIZE");
+                fprintf(csv, ", subfiling_ioc_per_node, %s, subfiling_stripe_size, %s",
+                        ioc_per_node ? ioc_per_node : "1",
+                        stripe_size ? stripe_size : "33554432");
+                const char *subfile_prefix = getenv("H5FD_SUBFILING_SUBFILE_PREFIX");
+                const char *config_prefix  = getenv("H5FD_SUBFILING_CONFIG_FILE_PREFIX");
+                if (subfile_prefix)
+                    fprintf(csv, ", subfiling_subfile_prefix, %s", subfile_prefix);
+                if (config_prefix)
+                    fprintf(csv, ", subfiling_config_file_prefix, %s", config_prefix);
+            }
+            fputc('\n', csv);
             fflush(csv);
         }
     }
