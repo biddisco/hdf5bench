@@ -38,7 +38,12 @@ void usage(int rank) {
         printf("  [-c chunk_elements]\n");
         printf("  [-o output_prefix]\n");
         printf("  [-i num_iterations]\n");
-        printf("  [-s] use the HDF5 subfiling VFD (shared mode)\n");
+        printf("  [-v vfd]  mpio (default) or subfiling\n");
+        printf("  [-S stripe_size_bytes]  subfiling stripe size (default 33554432 = 32 MiB;\n"
+               "                          subfiling only; overrides H5FD_SUBFILING_STRIPE_SIZE)\n");
+        printf("  [-I]  subfiling: select every-Nth-rank IOCs; the stride N MUST be set via\n"
+               "        the environment variable H5FD_SUBFILING_IOC_SELECTION_CRITERIA\n"
+               "        (subfiling only)\n");
         printf("  [--printenv]\n");
     }
 }
@@ -73,6 +78,10 @@ int main(int argc, char **argv) {
 
     int iterations = 1;
     int use_subfiling = 0;
+    int ioc_every_nth = 0;         // -I: SELECT_IOC_EVERY_NTH_RANK (N from env)
+    size_t user_stripe_size = 0;   // -S: 0 = unset, driver default (32 MiB)
+    int stripe_given = 0;          // -S seen (0 is not a valid stripe size)
+    char vfd_error[64] = "";       // invalid -v argument, reported after init
 
     // ---------------------------
     // Parse args
@@ -86,7 +95,18 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-T") == 0) threshold = atoll(argv[++i]);
         else if (strcmp(argv[i], "-c") == 0) chunk_size = atoll(argv[++i]);
         else if (strcmp(argv[i], "-i") == 0) iterations = atoi(argv[++i]);
-        else if (strcmp(argv[i], "-s") == 0) use_subfiling = 1;
+        else if (strcmp(argv[i], "-v") == 0) {
+            if (strcmp(argv[++i], "subfiling") == 0) use_subfiling = 1;
+            else if (strcmp(argv[i], "mpio") != 0) {
+                // rank is not known yet (before MPI_Init): defer the error
+                snprintf(vfd_error, sizeof(vfd_error), "%s", argv[i]);
+            }
+        }
+        else if (strcmp(argv[i], "-S") == 0) {
+            user_stripe_size = atoll(argv[++i]);
+            stripe_given = 1;
+        }
+        else if (strcmp(argv[i], "-I") == 0) ioc_every_nth = 1;
         else if (strcmp(argv[i], "-o") == 0) strncpy(output_prefix, argv[++i], sizeof(output_prefix)-1);
         else if (strcmp(argv[i], "--printenv") == 0) print_env = 1;
     }
@@ -107,6 +127,32 @@ int main(int argc, char **argv) {
     if ((total_size == 0 && per_rank_size == 0) ||
         (total_size && per_rank_size)) {
         usage(rank);
+        MPI_Finalize();
+        return 1;
+    }
+    if (vfd_error[0]) {
+        if (rank == 0)
+            fprintf(stderr, "ERROR: unknown VFD '%s' (expected mpio or subfiling)\n", vfd_error);
+        MPI_Finalize();
+        return 1;
+    }
+    if (use_subfiling && stripe_given && user_stripe_size == 0) {
+        if (rank == 0) fprintf(stderr, "ERROR: -S requires a stripe size > 0\n");
+        MPI_Finalize();
+        return 1;
+    }
+    if (!use_subfiling && (user_stripe_size || ioc_every_nth)) {
+        if (rank == 0)
+            fprintf(stderr, "ERROR: -S/-I are subfiling options; add -v subfiling\n");
+        MPI_Finalize();
+        return 1;
+    }
+    if (ioc_every_nth && !getenv("H5FD_SUBFILING_IOC_SELECTION_CRITERIA")) {
+        // the stride N for SELECT_IOC_EVERY_NTH_RANK is only read from the
+        // environment (there is no FAPL field for it)
+        if (rank == 0)
+            fprintf(stderr, "ERROR: -I needs the IOC stride N in the environment: "
+                            "export H5FD_SUBFILING_IOC_SELECTION_CRITERIA=<N>\n");
         MPI_Finalize();
         return 1;
     }
@@ -228,12 +274,32 @@ int main(int argc, char **argv) {
         if (use_subfiling)
         {
 #ifdef H5_HAVE_SUBFILING_VFD
-            // stack the subfiling VFD on the mpio fapl with the driver
-            // defaults (one IOC per node, 32 MiB stripes); the documented
-            // H5FD_SUBFILING_* environment variables override them at
-            // file-open time (H5FD_SUBFILING_STRIPE_SIZE, _IOC_PER_NODE,
-            // _IOC_SELECTION_CRITERIA) -- keep all tuning in the environment
-            if (H5Pset_fapl_subfiling(plist, NULL) < 0) {
+            // stack the subfiling VFD on the mpio fapl.  Precedence:
+            // CLI (-S/-I) > exported H5FD_SUBFILING_* env vars > driver
+            // defaults (one IOC per node, 32 MiB stripes); env beats FAPL
+            // at file-open time, so -S mediates through the env too.
+            if (user_stripe_size) {
+                char stripe[32];
+                snprintf(stripe, sizeof(stripe), "%zu", user_stripe_size);
+                setenv("H5FD_SUBFILING_STRIPE_SIZE", stripe, 1);
+            }
+            if (ioc_every_nth) {
+                // select the method in the FAPL; the stride N comes from
+                // H5FD_SUBFILING_IOC_SELECTION_CRITERIA (validated above)
+                H5FD_subfiling_config_t sf;
+                if (H5Pget_fapl_subfiling(plist, &sf) < 0) {
+                    if (rank == 0) fprintf(stderr, "ERROR: H5Pget_fapl_subfiling failed\n");
+                    MPI_Finalize();
+                    return 1;
+                }
+                sf.shared_cfg.ioc_selection = SELECT_IOC_EVERY_NTH_RANK;
+                if (H5Pset_fapl_subfiling(plist, &sf) < 0) {
+                    if (rank == 0) fprintf(stderr, "ERROR: H5Pset_fapl_subfiling failed\n");
+                    MPI_Finalize();
+                    return 1;
+                }
+            }
+            else if (H5Pset_fapl_subfiling(plist, NULL) < 0) {
                 if (rank == 0) fprintf(stderr, "ERROR: H5Pset_fapl_subfiling failed\n");
                 MPI_Finalize();
                 return 1;
@@ -362,9 +428,16 @@ int main(int argc, char **argv) {
                 // env vars override the driver defaults at open time
                 const char *ioc_per_node = getenv("H5FD_SUBFILING_IOC_PER_NODE");
                 const char *stripe_size  = getenv("H5FD_SUBFILING_STRIPE_SIZE");
-                printf("Subfiling: yes (IOCs per node: %s, stripe size: %s)\n",
-                       ioc_per_node ? ioc_per_node : "1 (default)",
-                       stripe_size ? stripe_size : "33554432 (default)");
+                if (ioc_every_nth) {
+                    const char *criteria = getenv("H5FD_SUBFILING_IOC_SELECTION_CRITERIA");
+                    printf("Subfiling: yes (every %s-th rank is an IOC, stripe size: %s)\n",
+                           criteria ? criteria : "?",
+                           stripe_size ? stripe_size : "33554432 (default)");
+                }
+                else
+                    printf("Subfiling: yes (IOCs per node: %s, stripe size: %s)\n",
+                           ioc_per_node ? ioc_per_node : "1 (default)",
+                           stripe_size ? stripe_size : "33554432 (default)");
             }
 
             printf("\n");
@@ -398,6 +471,7 @@ int main(int argc, char **argv) {
                     ", alignment_bytes, %zu"
                     ", alignment_threshold_bytes, %zu"
                     ", chunk_elements, %llu"
+                    ", vfd, %s"
                     ", subfiling, %d"
                     ", create_max_s, %.8g"
                     ", create_min_s, %.8g"
@@ -418,24 +492,34 @@ int main(int argc, char **argv) {
                     ", total_s, %.8g"
                     ", bandwidth_write_GiB_s, %.8g"
                     ", bandwidth_flush_GiB_s, %.8g"
-                    ", bandwidth_close_GiB_s, %.8g",
+                    ", bandwidth_close_GiB_s, %.8g"
+                    ", subfiling_ioc_selection, %s",
                     iter, iterations, mode, scaling, size, num_fields, per_rank_size, total_bytes,
-                    alignment, threshold, (unsigned long long)chunk_size, use_subfiling,
+                    alignment, threshold, (unsigned long long)chunk_size,
+                    use_subfiling ? "subfiling" : "mpio", use_subfiling,
                     stats_create.max, stats_create.min, stats_create.mean, stats_create.std,
                     stats_write.max, stats_write.min, stats_write.mean, stats_write.std,
                     stats_flush.max, stats_flush.min, stats_flush.mean, stats_flush.std,
                     stats_close.max, stats_close.min, stats_close.mean, stats_close.std, t_total,
                     total_bytes / (t_bar_write - t_start) / GiB,
-                    total_bytes / (t_bar_flush - t_start) / GiB, total_bytes / t_total / GiB);
+                    total_bytes / (t_bar_flush - t_start) / GiB, total_bytes / t_total / GiB,
+                    use_subfiling ? (ioc_every_nth ? "every-nth-rank" : "one-per-node")
+                                  : "n/a");
             // record the governing H5FD_SUBFILING_* env vars (H5Pget_fapl_subfiling
-            // does not reflect them): the tuning knobs with their defaults, and
-            // the placement prefixes only when actually set
+            // does not reflect them): the tuning knobs with their effective
+            // values, and the placement prefixes only when actually set
             if (use_subfiling) {
-                const char *ioc_per_node = getenv("H5FD_SUBFILING_IOC_PER_NODE");
-                const char *stripe_size  = getenv("H5FD_SUBFILING_STRIPE_SIZE");
-                fprintf(csv, ", subfiling_ioc_per_node, %s, subfiling_stripe_size, %s",
-                        ioc_per_node ? ioc_per_node : "1",
+                const char *stripe_size = getenv("H5FD_SUBFILING_STRIPE_SIZE");
+                fprintf(csv, ", subfiling_stripe_size, %s",
                         stripe_size ? stripe_size : "33554432");
+                if (ioc_every_nth)
+                    fprintf(csv, ", subfiling_ioc_stride, %s",
+                            getenv("H5FD_SUBFILING_IOC_SELECTION_CRITERIA"));
+                else {
+                    const char *ioc_per_node = getenv("H5FD_SUBFILING_IOC_PER_NODE");
+                    fprintf(csv, ", subfiling_ioc_per_node, %s",
+                            ioc_per_node ? ioc_per_node : "1");
+                }
                 const char *subfile_prefix = getenv("H5FD_SUBFILING_SUBFILE_PREFIX");
                 const char *config_prefix  = getenv("H5FD_SUBFILING_CONFIG_FILE_PREFIX");
                 if (subfile_prefix)

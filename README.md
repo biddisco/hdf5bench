@@ -24,7 +24,7 @@ The goal is to provide clear, reproducible measurements of:
 
 -   MPI-parallel HDF5 I/O
 -   Shared-file access pattern
--   Optional HDF5 subfiling VFD (`-s`) stacked on MPI-IO
+-   Optional HDF5 subfiling VFD (`-v subfiling`) stacked on MPI-IO
 -   Configurable:
     -   Number of ranks
     -   Number of datasets (fields)
@@ -82,51 +82,67 @@ where options are
   [-c chunk_elements]
   [-o output_prefix]
   [-i num_iterations]
-  [-s] use the HDF5 subfiling VFD (shared mode)
+  [-v vfd]  mpio (default) or subfiling
+  [-S stripe_size_bytes]  subfiling stripe size (default 32 MiB; overrides
+                          H5FD_SUBFILING_STRIPE_SIZE)
+  [-I]  subfiling: every-Nth-rank IOCs; the stride N MUST be set via
+        the environment variable H5FD_SUBFILING_IOC_SELECTION_CRITERIA
 ```
 
-## Subfiling VFD (`-s`)
+## Subfiling VFD (`-v subfiling`)
 
-`-s` stacks the HDF5 subfiling VFD on top of MPI-IO with the **driver
-defaults**: one I/O concentrator (IOC) per node, 32 MiB stripes, one
-subfile per IOC.  MPI ranks acting as IOCs aggregate the data of the
+`-v subfiling` stacks the HDF5 subfiling VFD on top of MPI-IO with the
+**driver defaults**: one I/O concentrator (IOC) per node, 32 MiB stripes,
+one subfile per IOC.  MPI ranks acting as IOCs aggregate the data of the
 other ranks on their node into per-IOC subfiles, striped round-robin by
 stripe size.  It requires an HDF5 built with the subfiling VFD
 (`H5_HAVE_SUBFILING_VFD`; the CMake probe above reports this) and MPI-IO
 with `MPI_THREAD_MULTIPLE`, which the benchmark requests itself.
 
-The benchmark sets no subfiling parameters itself: everything is tuned
-through the documented `H5FD_SUBFILING_*` environment variables, which
-override the driver defaults at file-open time (they take precedence over
-FAPL settings and are not reflected in `H5Pget_fapl_subfiling()`):
+Two command line options tune the subfiling configuration; the precedence
+is **CLI > exported `H5FD_SUBFILING_*` env vars > driver defaults**
+(env vars override FAPL settings at file-open time and are not reflected
+in `H5Pget_fapl_subfiling()`, so `-S` mediates through the env too):
 
-| Variable | Effect with hdf5bench |
-|----------|-----------------------|
-| `H5FD_SUBFILING_IOC_PER_NODE` | Number of MPI ranks per node to use as IOCs (each IOC gets one subfile). Default 1 = one IOC (subfile) per node. The main knob. |
-| `H5FD_SUBFILING_STRIPE_SIZE` | Subfile stripe size in bytes (interpreted as long long, must be > 0). Default 33554432 = 32 MiB. |
-| `H5FD_SUBFILING_IOC_SELECTION_CRITERIA` | Only meaningful for the `SELECT_IOC_EVERY_NTH_RANK` / `SELECT_IOC_TOTAL` selection methods, which the benchmark does not use (it keeps the driver default, one IOC per node) — **ignored**. |
+| Option / Variable | Effect with hdf5bench |
+|-------------------|-----------------------|
+| `-S bytes` | Subfile stripe size in bytes (must be > 0). Sets `H5FD_SUBFILING_STRIPE_SIZE`, overriding an exported value. Default 33554432 = 32 MiB. |
+| `-I` | Select `SELECT_IOC_EVERY_NTH_RANK`: every N-th rank is an IOC. The stride N **must** come from `H5FD_SUBFILING_IOC_SELECTION_CRITERIA` (there is no FAPL field for it); without it the benchmark exits with an error. Without `-I`, the driver default `SELECT_IOC_ONE_PER_NODE` applies. |
+| `H5FD_SUBFILING_IOC_PER_NODE` | Number of MPI ranks per node to use as IOCs (each IOC gets one subfile), when `-I` is **not** given. Default 1 = one IOC (subfile) per node. |
 | `H5FD_SUBFILING_SUBFILE_PREFIX` | Optional directory prefix for the generated subfiles (default: alongside the logical file). |
 | `H5FD_SUBFILING_CONFIG_FILE_PREFIX` | Optional directory for the subfiling config file (`<file>.subfile_<inode>.config`); must exist. Keep it short (~900 char limit in the driver info). |
+
+Note: `stripe_count` (the target number of subfiles) is left at the
+driver default `-1` (one subfile per IOC): an explicit count only matters
+when pre-creating the file on a single rank, which the benchmark does not
+do, and a count that disagrees with the IOC selection breaks the
+rank-to-subfile mapping.
 
 On reopen of an existing file, an existing subfiling config file takes
 precedence over both the environment and the FAPL (HDF5 reads the stripe
 size and subfile count used at creation time).
 
-The actual settings in force are written into the `CSVData-2` summary
-line: `subfiling_ioc_per_node` and `subfiling_stripe_size` always
-(env values when set, the defaults otherwise), plus
-`subfiling_subfile_prefix` and `subfiling_config_file_prefix` when those
+The configuration in force is written into the `CSVData-2` summary line:
+`vfd` (always), `subfiling_ioc_selection` (always: the method used or
+`n/a` for MPIO), `subfiling_stripe_size` plus `subfiling_ioc_stride`
+(`-I` runs) or `subfiling_ioc_per_node` (default method) for subfiling
+runs — env values when set, the defaults otherwise — and
+`subfiling_subfile_prefix` / `subfiling_config_file_prefix` when those
 variables are set.
 
 Examples:
 
 ``` bash
 # driver defaults: one IOC (and subfile) per node, 32 MiB stripes
-srun -n 256 ./hdf5bench -p 1G -s -o /scratch/bench
+srun -n 256 ./hdf5bench -p 1G -v subfiling -o /scratch/bench
 
 # every rank is an IOC (one subfile per rank), 16 MiB stripes
-srun -n 256 ./hdf5bench -p 1G -s -o /scratch/bench \
+srun -n 256 ./hdf5bench -p 1G -v subfiling -S 16777216 \
     -e H5FD_SUBFILING_IOC_PER_NODE=8
+
+# every 4th rank is an IOC (stride N from the env), 8 MiB stripes
+srun -n 256 ./hdf5bench -p 1G -v subfiling -S 8388608 -I \
+    -e H5FD_SUBFILING_IOC_SELECTION_CRITERIA=4
 
 # put subfiles on the striped filesystem, config file elsewhere
 export H5FD_SUBFILING_SUBFILE_PREFIX=/capstor/scratch/subfiles
