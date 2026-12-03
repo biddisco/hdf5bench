@@ -7,10 +7,23 @@ find_package(HDF5 REQUIRED COMPONENTS C)
 find_package(MPI REQUIRED)
 
 # compile-time probe: does this HDF5 expose the subfiling VFD?
-# H5_HAVE_SUBFILING_VFD is defined in H5pubconf.h when configured with it.
-include(CheckSymbolExists)
-set(CMAKE_REQUIRED_INCLUDES "${HDF5_INCLUDE_DIRS}")
-check_symbol_exists(H5_HAVE_SUBFILING_VFD "hdf5.h" HDF5_HAS_SUBFILING_VFD)
+# H5_HAVE_SUBFILING_VFD is a macro in H5pubconf.h (included via hdf5.h);
+# check_symbol_exists cannot see macros (it takes the symbol's address),
+# so probe with an #ifdef compile test instead.  Mirrors the #ifdef used
+# by the source itself, so the two always agree.  hdf5.h pulls in <mpi.h>
+# for parallel builds, so MPI's include dirs are needed by the probe too.
+include(CheckCSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES "${HDF5_INCLUDE_DIRS};${MPI_C_INCLUDE_DIRS}")
+unset(CMAKE_REQUIRED_LIBRARIES) # compile-only: the macro needs no library
+check_c_source_compiles(
+    "#include <hdf5.h>
+#ifdef H5_HAVE_SUBFILING_VFD
+int main(void) { return 0; }
+#else
+#error \"HDF5 built without the subfiling VFD\"
+#endif
+" HDF5_HAS_SUBFILING_VFD)
+unset(CMAKE_REQUIRED_INCLUDES)
 
 add_executable(hdf5bench hdf5bench.c)
 target_link_libraries(hdf5bench PRIVATE MPI::MPI_C ${HDF5_LIBRARIES} m)
