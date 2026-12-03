@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(hdf5bench LANGUAGES C)
+project(hdf5bench LANGUAGES C CXX)
 
 # HDF5 with parallel support (subfiling stacks on the MPIO VFD); the
 # HDF5_PREFER_PARALLEL default already requests the parallel-enabled build.
@@ -33,4 +33,14 @@ if(HDF5_HAS_SUBFILING_VFD)
     message(STATUS "HDF5 subfiling VFD: available (-s enabled)")
 else()
     message(STATUS "HDF5 subfiling VFD: NOT available (-s will fail at runtime)")
+endif()
+
+# bp5bench: optional, built when an ADIOS2 with the BP5 engine is found
+find_package(adios2 QUIET)
+if(adios2_FOUND)
+    add_executable(bp5bench bp5bench.cpp)
+    target_link_libraries(bp5bench PRIVATE MPI::MPI_CXX adios2::adios2)
+    message(STATUS "bp5bench: building against ADIOS2 ${adios2_VERSION}")
+else()
+    message(STATUS "bp5bench: ADIOS2 not found, skipping (hdf5bench only)")
 endif()
