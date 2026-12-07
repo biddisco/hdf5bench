@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
+#include <unistd.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -66,6 +68,9 @@ static void usage(int rank) {
                "                         DataSizeBased\n");
         printf("  [-n num_aggregators]   ranks that write to disk\n");
         printf("  [-F num_sub_files]     files the aggregators write\n");
+        printf("  --no-fsync  do NOT fsync: the timed region includes a real fsync of\n"
+               "              the dataset; disabling measures kernel page-cache writes,\n"
+               "              not disk bandwidth\n");
     }
 }
 
@@ -88,6 +93,25 @@ static int create_output_dir(const std::string &prefix, int rank) {
     return dirStatus;
 }
 
+/* fsync every file in the dataset directory (and the directory itself):
+ * ADIOS2 Close() writes through the kernel page cache, so without this
+ * a truncated/re-created dataset may never reach the disks */
+static void sync_dataset(const std::string &dirname) {
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dirname, ec)) {
+        int fd = open(entry.path().c_str(), O_RDONLY);
+        if (fd >= 0) {
+            fsync(fd);
+            close(fd);
+        }
+    }
+    int dirfd = open(dirname.c_str(), O_RDONLY);
+    if (dirfd >= 0) {
+        fsync(dirfd);
+        close(dirfd);
+    }
+}
+
 int main(int argc, char **argv) {
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, nullptr);
 
@@ -99,6 +123,8 @@ int main(int argc, char **argv) {
     int num_fields = 1;
     int iterations = 1;
     int num_aggregators = 0;   // 0 = unset, ADIOS2 default (one per node)
+    int use_fsync = 1;   // default ON: without fsync the numbers measure
+                         // page-cache writes, not disk bandwidth
     int num_sub_files = 0;     // 0 = unset, derived from aggregators
     std::string agg_type;      // empty = unset, ADIOS2 default (TwoLevelShm)
     std::string output_prefix = "bp5bench_dump";
@@ -111,6 +137,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-A") == 0) agg_type = argv[++i];
         else if (strcmp(argv[i], "-n") == 0) num_aggregators = atoi(argv[++i]);
         else if (strcmp(argv[i], "-F") == 0) num_sub_files = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--no-fsync") == 0) use_fsync = 0;
         else if (strcmp(argv[i], "-o") == 0) output_prefix = argv[++i];
         else {
             if (rank == 0) { fprintf(stderr, "ERROR: unknown argument %s\n", argv[i]); usage(rank); }
@@ -231,6 +258,7 @@ int main(int argc, char **argv) {
         double t3 = MPI_Wtime();
 
         writer.Close();
+        if (use_fsync) sync_dataset(dirname);
         double t4 = MPI_Wtime();
 
         MPI_Barrier(MPI_COMM_WORLD);
@@ -257,6 +285,7 @@ int main(int argc, char **argv) {
                    num_sub_files > 0 ? std::to_string(num_sub_files).c_str() : "default");
             printf("Total data: %.3f GiB\n", total_bytes / GiB);
             printf("Iteration: %i of %i\n", iter, iterations);
+            printf("Fsync: %s\n", use_fsync ? "yes" : "no");
             printf("\n");
             printf("Open:     %11.6f s   Put: %11.6f s   EndStep: %11.6f s   Close: %11.6f s "
                    "(max over ranks)\n",
@@ -279,6 +308,7 @@ int main(int argc, char **argv) {
                     ", aggregation_type, %s"
                     ", num_aggregators, %s"
                     ", num_sub_files, %s"
+                    ", fsync, %d"
                     ", open_max_s, %.8g"
                     ", open_min_s, %.8g"
                     ", open_mean_s, %.8g"
@@ -302,6 +332,7 @@ int main(int argc, char **argv) {
                     agg_type.empty() ? "default" : agg_type.c_str(),
                     num_aggregators > 0 ? std::to_string(num_aggregators).c_str() : "default",
                     num_sub_files > 0 ? std::to_string(num_sub_files).c_str() : "default",
+                    use_fsync,
                     stats_open.max, stats_open.min, stats_open.mean, stats_open.std,
                     stats_put.max, stats_put.min, stats_put.mean, stats_put.std,
                     stats_endstep.max, stats_endstep.min, stats_endstep.mean, stats_endstep.std,

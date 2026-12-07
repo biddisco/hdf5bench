@@ -87,6 +87,10 @@ where options are
                           H5FD_SUBFILING_STRIPE_SIZE)
   [-I]  subfiling: every-Nth-rank IOCs; the stride N MUST be set via
         the environment variable H5FD_SUBFILING_IOC_SELECTION_CRITERIA
+  --no-fsync  do NOT fsync (fsync is ON by default: the timed region
+        includes a real fsync, so bandwidths measure disk arrival; without
+        it, re-created files may be dropped by the kernel page cache
+        without ever touching disk, inflating the numbers arbitrarily)
 ```
 
 ## Subfiling VFD (`-v subfiling`)

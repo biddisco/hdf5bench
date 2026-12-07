@@ -44,6 +44,10 @@ void usage(int rank) {
         printf("  [-I]  subfiling: select every-Nth-rank IOCs; the stride N MUST be set via\n"
                "        the environment variable H5FD_SUBFILING_IOC_SELECTION_CRITERIA\n"
                "        (subfiling only)\n");
+        printf("  --no-fsync  do NOT fsync: H5Fflush only reaches the kernel page\n"
+               "              cache, and re-created files can be dropped without ever\n"
+               "              touching disk -- the numbers then measure cache writes,\n"
+               "              not disk bandwidth (fsync is the default)\n");
         printf("  [--printenv]\n");
     }
 }
@@ -78,6 +82,8 @@ int main(int argc, char **argv) {
 
     int iterations = 1;
     int use_subfiling = 0;
+    int use_fsync = 1;   // default ON: without fsync the numbers measure
+                         // page-cache writes, not disk bandwidth
     int ioc_every_nth = 0;         // -I: SELECT_IOC_EVERY_NTH_RANK (N from env)
     size_t user_stripe_size = 0;   // -S: 0 = unset, driver default (32 MiB)
     int stripe_given = 0;          // -S seen (0 is not a valid stripe size)
@@ -107,6 +113,7 @@ int main(int argc, char **argv) {
             stripe_given = 1;
         }
         else if (strcmp(argv[i], "-I") == 0) ioc_every_nth = 1;
+        else if (strcmp(argv[i], "--no-fsync") == 0) use_fsync = 0;
         else if (strcmp(argv[i], "-o") == 0) strncpy(output_prefix, argv[++i], sizeof(output_prefix)-1);
         else if (strcmp(argv[i], "--printenv") == 0) print_env = 1;
     }
@@ -387,6 +394,14 @@ int main(int argc, char **argv) {
 
         double t_flush_start = MPI_Wtime();
         H5Fflush(file, H5F_SCOPE_GLOBAL);
+        if (use_fsync) {
+            // H5Fflush only reaches the kernel page cache; sync the VFD
+            // handle (an MPI_File under the mpio VFD, shared or per-rank)
+            // so the timing covers actual disk arrival
+            void *handle = NULL;
+            if (H5Fget_vfd_handle(file, H5P_DEFAULT, &handle) >= 0 && handle)
+                MPI_File_sync(*(MPI_File *)handle);
+        }
         double t_flush = MPI_Wtime() - t_flush_start;
 
         MPI_Barrier(MPI_COMM_WORLD);
@@ -448,6 +463,7 @@ int main(int argc, char **argv) {
             printf(" Flush time: %11.6f s %11.6f %11.6f %11.6f\n", stats_flush.max,  stats_flush.min,  stats_flush.mean,  stats_flush.std);
             printf(" Close time: %11.6f s %11.6f %11.6f %11.6f\n", stats_close.max,  stats_close.min,  stats_close.mean,  stats_close.std);
             printf(" Total time: %11.6f s\n", t_total);
+            printf("Fsync: %s\n", use_fsync ? "yes" : "no");
 
             printf("\n");
             printf("Bandwidth (create+write): %8.3f GiB/s\n", total_bytes / (t_bar_write - t_start) / GiB);
@@ -473,6 +489,7 @@ int main(int argc, char **argv) {
                     ", chunk_elements, %llu"
                     ", vfd, %s"
                     ", subfiling, %d"
+                    ", fsync, %d"
                     ", create_max_s, %.8g"
                     ", create_min_s, %.8g"
                     ", create_mean_s, %.8g"
@@ -496,7 +513,7 @@ int main(int argc, char **argv) {
                     ", subfiling_ioc_selection, %s",
                     iter, iterations, mode, scaling, size, num_fields, per_rank_size, total_bytes,
                     alignment, threshold, (unsigned long long)chunk_size,
-                    use_subfiling ? "subfiling" : "mpio", use_subfiling,
+                    use_subfiling ? "subfiling" : "mpio", use_subfiling, use_fsync,
                     stats_create.max, stats_create.min, stats_create.mean, stats_create.std,
                     stats_write.max, stats_write.min, stats_write.mean, stats_write.std,
                     stats_flush.max, stats_flush.min, stats_flush.mean, stats_flush.std,
